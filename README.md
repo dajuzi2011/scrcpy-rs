@@ -10,6 +10,8 @@
 
 ## 快速开始
 
+不想编译就直接下：**[最新 Release](https://github.com/dajuzi2011/scrcpy-rs/releases/latest)**（`scrcpy-rs-v0.1.1-win64.exe`，单文件，双击即用）。
+
 ```bash
 # 编译
 cargo build --release
