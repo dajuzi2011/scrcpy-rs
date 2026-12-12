@@ -76,6 +76,17 @@ pub const KEYCODE_DPAD_RIGHT: u32 = 22;
 pub const KEYCODE_APP_SWITCH: u32 = 187;
 pub const KEYCODE_F1: u32 = 131;
 
+// 小键盘（NumLock 打开时 Windows 发 VK_NUMPAD0..9 / VK_MULTIPLY…）
+pub const KEYCODE_NUMPAD_0: u32 = 144;
+pub const KEYCODE_NUMPAD_DIVIDE: u32 = 154;
+pub const KEYCODE_NUMPAD_MULTIPLY: u32 = 155;
+pub const KEYCODE_NUMPAD_SUBTRACT: u32 = 156;
+pub const KEYCODE_NUMPAD_ADD: u32 = 157;
+pub const KEYCODE_NUMPAD_DOT: u32 = 158;
+pub const KEYCODE_NUMPAD_COMMA: u32 = 159;
+pub const KEYCODE_NUMPAD_ENTER: u32 = 160;
+pub const KEYCODE_NUMPAD_EQUALS: u32 = 161;
+
 /// 控制通道。内部用 Arc<Mutex<..>> 包装，方便多个线程各自持有一份句柄：
 /// UI 线程发输入、剪贴板线程发文本、后台线程读设备消息，互不干扰。
 #[derive(Clone)]
@@ -122,26 +133,6 @@ impl Controller {
         buf.extend_from_slice(&(repeat as i32).to_be_bytes());
         buf.extend_from_slice(&(meta as i32).to_be_bytes());
         self.send(&buf)
-    }
-
-    /// 注入文本（UTF-8）。单条上限约 256KB，这里按 250 字节切分
-    pub fn text(&self, text: &str) -> Result<()> {
-        let mut start = 0usize;
-        let bytes = text.as_bytes();
-        while start < bytes.len() {
-            let mut end = (start + 250).min(bytes.len());
-            while end > start && !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            let chunk = &text[start..end];
-            let mut buf = Vec::with_capacity(5 + chunk.len());
-            buf.push(1);
-            buf.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
-            buf.extend_from_slice(chunk.as_bytes());
-            self.send(&buf)?;
-            start = end;
-        }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -324,31 +315,8 @@ impl Controller {
     }
 }
 
-/// 这段文本能否靠 INJECT_TEXT 送达。
-///
-/// 服务端是用 `KeyCharacterMap.getEvents()` 逐字符找按键的，只有键盘布局上真的存在
-/// 的字符（ASCII 可见字符、换行、制表符）才映射得出来；中文、日文、emoji 一律失败并
-/// 打印 `Could not inject char u+xxxx`。这类文本必须走剪贴板粘贴。
-pub fn text_is_typeable(text: &str) -> bool {
-    text.chars()
-        .all(|c| (' '..='~').contains(&c) || c == '\n' || c == '\t')
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn classifies_typeable_text() {
-        assert!(text_is_typeable("hello world"));
-        assert!(text_is_typeable("a\tb\nc"));
-        assert!(text_is_typeable(""));
-        // CJK / emoji / 全角标点都没有键位，必须走粘贴
-        assert!(!text_is_typeable("哦这招呼"));
-        assert!(!text_is_typeable("abc 中文"));
-        assert!(!text_is_typeable("🙂"));
-        assert!(!text_is_typeable("，"));
-    }
 
     /// 各消息的长度前缀宽度不一样，这里锁住字节布局，避免以后照抄出错
     #[test]

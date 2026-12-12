@@ -15,6 +15,7 @@ mod error;
 mod hid;
 mod mf;
 mod panel;
+mod pool;
 mod record;
 mod server;
 mod screenshot;

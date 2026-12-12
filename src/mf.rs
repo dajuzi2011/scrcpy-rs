@@ -51,6 +51,9 @@ pub struct Decoder {
     output_buffer_size: u32,
     /// 缓存的 SPS/PPS，关键帧前自动前置
     config: Vec<u8>,
+    /// 回收的帧缓冲。每帧新分配 4.8MB 既要清零又要重新缺页上千次，
+    /// 上一帧没人再用（没被截图拿走）时把它的内存拿回来接着写
+    spare: Option<Vec<u8>>,
 }
 
 impl Decoder {
@@ -73,6 +76,19 @@ impl Decoder {
                 let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             }
 
+            if let Ok(api) = transform.cast::<ICodecAPI>() {
+                // 低延迟模式：解码器不攒帧，交互时画面响应更快
+                let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &windows::core::VARIANT::from(true));
+                // 解码线程数默认交给系统决定。实测 1/2/4/8 之间总 CPU 差别在噪声范围内，
+                // 固定成某个值反而可能在别的机器上变慢；需要对比时用环境变量覆盖
+                if let Some(n) = std::env::var("SCRCPY_RS_DEC_THREADS").ok().and_then(|v| v.parse::<u32>().ok()) {
+                    let _ = api.SetValue(
+                        &CODECAPI_AVDecNumWorkerThreads,
+                        &windows::core::VARIANT::from(n),
+                    );
+                }
+            }
+
             Ok(Self {
                 transform,
                 sps_dims: None,
@@ -86,6 +102,7 @@ impl Decoder {
                 provides_samples: false,
                 output_buffer_size: 0,
                 config: Vec::new(),
+                spare: None,
             })
         }
     }
@@ -104,6 +121,12 @@ impl Decoder {
                 self.update_visible();
             }
         }
+    }
+
+    /// 把一帧用完的缓冲交还给解码器复用（尺寸不合适时会被丢弃）
+    pub fn give_buffer(&mut self, mut b: Vec<u8>) {
+        b.clear();
+        self.spare = Some(b);
     }
 
     /// 当前的 SPS/PPS（Annex-B），录制时作为 MP4 的 sequence header
@@ -403,7 +426,11 @@ impl Decoder {
             None => return Ok(None),
         };
         unsafe {
-            let buffer = sample.ConvertToContiguousBuffer()?;
+            // 常见情况是单缓冲：直接取第 0 块，省掉 ConvertToContiguousBuffer 的对象创建
+            let buffer = match sample.GetBufferCount() {
+                Ok(1) => sample.GetBufferByIndex(0)?,
+                _ => sample.ConvertToContiguousBuffer()?,
+            };
             let mut ptr: *mut u8 = std::ptr::null_mut();
             let mut max_len = 0u32;
             let mut cur_len = 0u32;
@@ -449,17 +476,27 @@ impl Decoder {
             // 只需要拷贝可见区域用得到的部分（Y 的 h 行 + UV 的 h/2 行）
             let uv_chroma_rows = h.div_ceil(2);
             let copy_len = uv_offset + y_stride * uv_chroma_rows;
-            let mut data = vec![0u8; copy_len];
-            if copy_len == len && uv_offset == y_stride * buf_h {
-                std::ptr::copy_nonoverlapping(ptr, data.as_mut_ptr(), copy_len);
-            } else {
-                // 分两段拷贝，跳过中间的填充行
-                std::ptr::copy_nonoverlapping(ptr, data.as_mut_ptr(), y_stride * h);
-                std::ptr::copy_nonoverlapping(
-                    ptr.add(uv_offset),
-                    data.as_mut_ptr().add(uv_offset),
-                    y_stride * uv_chroma_rows,
-                );
+            // 先写进预留容量再 set_len：省掉一次 4.8MB 的清零；缓冲本身尽量复用上一帧的
+            let mut data = match self.spare.take() {
+                Some(v) if v.capacity() >= copy_len => v,
+                _ => Vec::with_capacity(copy_len),
+            };
+            data.clear();
+            {
+                let spare = data.spare_capacity_mut();
+                let dst = spare.as_mut_ptr() as *mut u8;
+                if copy_len == len && uv_offset == y_stride * buf_h {
+                    std::ptr::copy_nonoverlapping(ptr, dst, copy_len);
+                } else {
+                    // 分两段拷贝，跳过中间的填充行
+                    std::ptr::copy_nonoverlapping(ptr, dst, y_stride * h);
+                    std::ptr::copy_nonoverlapping(
+                        ptr.add(uv_offset),
+                        dst.add(uv_offset),
+                        y_stride * uv_chroma_rows,
+                    );
+                }
+                data.set_len(copy_len);
             }
             buffer.Unlock()?;
 

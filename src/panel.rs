@@ -140,7 +140,7 @@ impl Item {
 }
 
 /// 每次抓取的结果，面板上直接显示
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DumpStatus {
     pub ok: bool,
     pub nodes: usize,
@@ -150,7 +150,7 @@ pub struct DumpStatus {
 }
 
 /// 面板要显示的运行时状态（由 window.rs 从 Shared 里取）
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct State {
     pub overlay_on: bool,
     pub recording: bool,
@@ -313,6 +313,9 @@ fn rows(st: &State) -> Vec<Row> {
         Row::Toggle(Item::Clipboard, "剪贴板同步", st.clipboard_on),
         Row::Pair(Item::Paste, "粘贴到设备", Item::Copy, "从设备复制"),
         Row::Toggle(Item::UhidKeyboard, "UHID 键盘", st.uhid_keyboard),
+        // 本机输入法被摘掉了（只送英文），要打中文得让「手机上的输入法」去组字：
+        // UHID 键盘把按键当物理键盘送过去，手机输入法就会出候选
+        Row::Info("输入中文请使用 UHID 键盘".into()),
         Row::Toggle(Item::UhidMouse, "相对鼠标", st.uhid_mouse),
         Row::Toggle(Item::Smooth, "平滑缩放", st.smooth_scale),
         Row::Info("把文件拖进窗口即可推送到手机".into()),

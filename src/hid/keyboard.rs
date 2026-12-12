@@ -49,6 +49,15 @@ pub fn vk_to_usage(vk: u32) -> Option<u8> {
         // 数字键 1..0 对应 usage 0x1E..0x27（注意顺序：1 在 0 前面）
         0x31..=0x39 => 0x1E + (vk - 0x31) as u8,      // 1-9
         0x30 => 0x27,                                  // 0
+        // 小键盘（Keypad 页）：1-9 = 0x59..0x61，0 = 0x62，. = 0x63
+        // 报告描述符的 usage 上限是 0x65，0x54..0x63 都在范围内
+        0x61..=0x69 => 0x58 + (vk - 0x60) as u8,       // 小键盘 1-9
+        0x60 => 0x62,                                  // 小键盘 0
+        0x6A => 0x55,                                  // 小键盘 *
+        0x6B => 0x57,                                  // 小键盘 +
+        0x6D => 0x56,                                  // 小键盘 -
+        0x6E => 0x63,                                  // 小键盘 .
+        0x6F => 0x54,                                  // 小键盘 /
         0x0D => 0x28,                                  // Enter
         0x1B => 0x29,                                  // Esc
         0x08 => 0x2A,                                  // Backspace
@@ -161,6 +170,18 @@ mod tests {
         assert_eq!(vk_to_usage(0x70), Some(0x3A)); // F1
         assert_eq!(vk_to_usage(0x7B), Some(0x45)); // F12
         assert_eq!(vk_to_usage(0xFE), None);
+    }
+
+    #[test]
+    fn keypad_usages() {
+        // 小键盘 1-9 与 0 的 HID usage 不是连续的（0 在 9 后面）
+        assert_eq!(vk_to_usage(0x61), Some(0x59)); // 小键盘 1
+        assert_eq!(vk_to_usage(0x65), Some(0x5D)); // 小键盘 5
+        assert_eq!(vk_to_usage(0x69), Some(0x61)); // 小键盘 9
+        assert_eq!(vk_to_usage(0x60), Some(0x62)); // 小键盘 0
+        assert_eq!(vk_to_usage(0x6E), Some(0x63)); // 小键盘 .
+        // 不能和主键盘数字撞车
+        assert_ne!(vk_to_usage(0x65), vk_to_usage(0x35));
     }
 
     #[test]

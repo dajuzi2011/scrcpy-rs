@@ -25,6 +25,7 @@ use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, VK_CONTROL, VK_MENU, VK_SHIFT,
     TME_LEAVE, TRACKMOUSEEVENT,
@@ -61,6 +62,17 @@ struct BackBuffer {
     /// 诊断用累计耗时（微秒）
     us_video: u64,
     us_panel: u64,
+    /// 诊断用：面板实际重画了几次
+    panel_draws: u32,
+    /// 后备位图刚重建：需要先把整块涂黑（黑边）
+    need_black: bool,
+    /// 上一次画面板时的状态。面板内容和上次一样就不重画——
+    /// 面板与视频区域不重叠，视频每帧只覆盖自己的那一块
+    last_panel: Option<panel::State>,
+    /// 上一次的几何：客户区宽高、面板宽、视频宽高。
+    /// 其中任何一项变化都得把整块离屏位图重涂——面板变窄时让出来的那条旧像素、
+    /// 旋转后旧视频的残影，都没有别的东西去覆盖，会留成「重影」。
+    last_geo: (i32, i32, i32, i32, i32),
     /// DIB 段的像素指针（32bpp 自上而下），我们自己往里写缩放结果
     bits: *mut u32,
     /// 每行像素数
@@ -91,6 +103,10 @@ impl BackBuffer {
                 fonts: None,
                 us_video: 0,
                 us_panel: 0,
+                panel_draws: 0,
+                need_black: true,
+                last_panel: None,
+                last_geo: (0, 0, 0, 0, 0),
                 bits: std::ptr::null_mut(),
                 stride_px: 0,
             })
@@ -148,6 +164,9 @@ impl BackBuffer {
             self.stride_px = cw as usize;
             self.w = cw;
             self.h = ch;
+            // 新位图内容未定义，黑边和面板都得重画
+            self.need_black = true;
+            self.last_panel = None;
             true
         }
     }
@@ -165,16 +184,43 @@ impl BackBuffer {
     ) -> u32 {
         let mut queue_us = 0u32;
         unsafe {
-            // 黑边（letterbox）
-            let rc = RECT {
-                left: 0,
-                top: 0,
-                right: cw,
-                bottom: ch,
-            };
-            let brush = CreateSolidBrush(COLORREF(0));
-            FillRect(self.mem_dc, &rc, brush);
-            let _ = DeleteObject(brush);
+            // 视频尺寸只在真的有帧时更新：帧断流时不能把「上次看到的尺寸」抹掉，
+            // 否则一断线就会把画面上的最后一帧涂黑
+            if let Some(f) = frame {
+                self.last_geo.3 = f.width as i32;
+                self.last_geo.4 = f.height as i32;
+            }
+            let geo = (cw, ch, panel_w, self.last_geo.3, self.last_geo.4);
+            if geo != self.last_geo {
+                self.last_geo = geo;
+                // 面板宽度变了：面板必须重画（state 里没有宽度，靠 last_panel 判不出来）
+                self.last_panel = None;
+                self.need_black = true;
+            }
+
+            // 黑边（letterbox）只在几何变化时涂一次：之后视频区域每帧都会被整块覆盖，
+            // 面板区域有自己的背景色，两者之外的空白不会变。
+            // 只清「视频矩形之外」的部分，视频自己的像素留着——拖面板时若正好断流，
+            // 画面上的最后一帧不该被抹成黑色。
+            if self.need_black {
+                let (vx, vy, vw, vh) = if let Some(f) = frame {
+                    video_rect(cw, ch, panel_w, f.width as i32, f.height as i32)
+                } else if self.last_geo.3 > 0 && self.last_geo.4 > 0 {
+                    video_rect(cw, ch, panel_w, self.last_geo.3, self.last_geo.4)
+                } else {
+                    (0, 0, 0, 0)
+                };
+                if vw > 0 && vh > 0 {
+                    let (l, t, r, b) = (vx, vy, vx + vw, vy + vh);
+                    fill_black(self.mem_dc, 0, 0, cw, t);
+                    fill_black(self.mem_dc, 0, b, cw, ch);
+                    fill_black(self.mem_dc, 0, t, l, b);
+                    fill_black(self.mem_dc, r, t, cw, b);
+                } else {
+                    fill_black(self.mem_dc, 0, 0, cw, ch);
+                }
+                self.need_black = false;
+            }
 
             if let Some(f) = frame {
                 let (x, y, w, h) = video_rect(cw, ch, panel_w, f.width as i32, f.height as i32);
@@ -197,14 +243,20 @@ impl BackBuffer {
             }
 
             if let Some(st) = panel {
-                let t_panel = std::time::Instant::now();
-                if self.fonts.is_none() {
-                    self.fonts = Some(panel::Fonts::create(dpi));
+                // 面板是一堆 GDI 文字，每帧重画要 1ms 多。它和视频区域不重叠，
+                // 所以只在显示的内容真的变了（开关、数值、提示文字、悬停高亮…）时才重画
+                if self.last_panel.as_ref() != Some(st) {
+                    let t_panel = std::time::Instant::now();
+                    if self.fonts.is_none() {
+                        self.fonts = Some(panel::Fonts::create(dpi));
+                    }
+                    if let Some(fonts) = self.fonts.as_ref() {
+                        panel::draw(self.mem_dc, cw, ch, panel_w, fonts, st);
+                    }
+                    self.us_panel += t_panel.elapsed().as_micros() as u64;
+                    self.panel_draws += 1;
+                    self.last_panel = Some((*st).clone());
                 }
-                if let Some(fonts) = self.fonts.as_ref() {
-                    panel::draw(self.mem_dc, cw, ch, panel_w, fonts, st);
-                }
-                self.us_panel += t_panel.elapsed().as_micros() as u64;
             }
         }
         queue_us
@@ -233,12 +285,30 @@ impl Drop for BackBuffer {
     }
 }
 
+/// 把一块矩形涂黑（空矩形直接跳过）
+unsafe fn fill_black(hdc: HDC, l: i32, t: i32, r: i32, b: i32) {
+    if r <= l || b <= t {
+        return;
+    }
+    let brush = CreateSolidBrush(COLORREF(0));
+    let _ = FillRect(
+        hdc,
+        &RECT {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        },
+        brush,
+    );
+    let _ = DeleteObject(brush);
+}
+
 /// 窗口把输入事件交给上层去编码成控制消息
 pub trait InputSink: Send {
     fn on_touch(&mut self, action: u8, x: i32, y: i32, vw: u32, vh: u32, down: bool);
     fn on_scroll(&mut self, x: i32, y: i32, vw: u32, vh: u32, vscroll: f32);
     fn on_key(&mut self, action: u8, keycode: u32, meta: u32);
-    fn on_text(&mut self, text: &str);
     fn on_command(&mut self, cmd: Command);
     /// 原始按键（UHID 键盘用）：vk 是 Windows 虚拟键，mods 是当前修饰键位
     fn on_key_raw(&mut self, _vk: u32, _down: bool, _mods: u8) {}
@@ -346,6 +416,13 @@ pub struct Shared {
     pub reconnect_busy: AtomicBool,
     /// 面板底部一行提示
     notice: Mutex<String>,
+    /// 最近一帧 NV12 原始数据。显示用的是按窗口大小直接转换出的缩略位图，
+    /// 截图 / 导出这类需要原画质的场合从这里重新做一次全分辨率转换
+    last_nv12: Mutex<Option<Arc<crate::mf::RawFrame>>>,
+    /// 视频在窗口里的像素尺寸（UI 线程每帧更新）。解码线程据此决定「转换到多大」——
+    /// 窗口只有源画面一半大时，就没必要把整帧 320 万像素都转一遍
+    disp_w: AtomicU32,
+    disp_h: AtomicU32,
     /// 由设备侧写入本机剪贴板后，这里记一下新的序号，避免 watcher 又推回设备（回环）
     pub clip_guard: AtomicU32,
     /// UHID 键盘开关（模拟物理键盘）
@@ -373,9 +450,6 @@ pub struct Shared {
     /// 诊断用：累计绘制耗时（微秒）与次数
     pub paint_us: std::sync::atomic::AtomicU64,
     pub paint_timed: AtomicU32,
-    /// 中文等非 ASCII 字符先攒在这里（IME 一次提交通常是连续多个 WM_CHAR），
-    /// 攒够一小段再整段送出去。存 UTF-16 码元，代理对因此不会被拆散。
-    text_buf: Mutex<Vec<u16>>,
     /// 视频流意外中断（解码线程置位，UI 循环看到后返回，交给上层重连）
     pub disconnected: AtomicBool,
     /// 会话状态：0 已连接 / 1 断开 / 2 重连中 / 3 致命
@@ -528,19 +602,6 @@ impl Shared {
         self.mouse_mask.store(0, Ordering::Relaxed);
     }
 
-    /// 取出攒下的非 ASCII 文本（并清空缓冲）
-    pub fn take_text(&self) -> String {
-        let Ok(mut g) = self.text_buf.lock() else {
-            return String::new();
-        };
-        if g.is_empty() {
-            return String::new();
-        }
-        let text = String::from_utf16_lossy(&g);
-        g.clear();
-        text
-    }
-
     /// 标记会话已连接
     pub fn set_connected(&self) {
         self.session.store(0, Ordering::Relaxed);
@@ -599,16 +660,50 @@ impl Shared {
         }
     }
 
-    /// 复制一份当前上屏的帧（截图用）
-    pub fn render_snapshot(&self) -> Option<FrameSurface> {
-        self.render.lock().ok().and_then(|g| {
-            g.as_ref().map(|f| FrameSurface {
-                pixels: f.pixels.clone(),
-                width: f.width,
-                height: f.height,
-                arrived: std::time::Instant::now(),
-            })
-        })
+    /// 记下视频在窗口里的像素尺寸（UI 线程每次绘制时调用）
+    pub fn set_display_size(&self, w: i32, h: i32) {
+        if w > 0 && h > 0 {
+            self.disp_w.store(w as u32, Ordering::Relaxed);
+            self.disp_h.store(h as u32, Ordering::Relaxed);
+        }
+    }
+
+    /// 视频在窗口里的像素尺寸；还没绘制过时返回 `(0, 0)`
+    pub fn display_size(&self) -> (usize, usize) {
+        (
+            self.disp_w.load(Ordering::Relaxed) as usize,
+            self.disp_h.load(Ordering::Relaxed) as usize,
+        )
+    }
+
+    /// 换上新一帧，并把上一帧的缓冲交还出来。
+    /// 只有上一帧已经没人持有（没被截图拿走）时才能复用，否则返回 None 让它正常释放
+    pub fn swap_last_nv12(&self, f: Arc<crate::mf::RawFrame>) -> Option<Vec<u8>> {
+        let old = self.last_nv12.lock().ok().and_then(|mut g| g.replace(f));
+        old.and_then(|a| Arc::try_unwrap(a).ok()).map(|f| f.data)
+    }
+
+    pub fn last_nv12(&self) -> Option<Arc<crate::mf::RawFrame>> {
+        self.last_nv12.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 截图用的全分辨率位图。显示用的是按窗口大小直接转换的缩略图，
+    /// 所以这里从保留的 NV12 原始帧重新转换一遍（截图是低频操作，这点开销无所谓）
+    pub fn full_res_frame(&self) -> Option<(Vec<u32>, usize, usize)> {
+        let f = self.last_nv12()?;
+        let (y, uv) = crate::mf::planes(&f);
+        let mut pixels = vec![0u32; f.width * f.height];
+        crate::yuv::nv12_to_bgra(
+            &mut pixels,
+            y,
+            uv,
+            f.width,
+            f.height,
+            f.y_stride,
+            f.uv_stride,
+            crate::yuv::Matrix::for_resolution(f.width as u32, f.height as u32),
+        );
+        Some((pixels, f.width, f.height))
     }
 
     /// 面板底部提示
@@ -737,13 +832,15 @@ impl Window {
                 reconnect_requested: AtomicBool::new(false),
                 reconnect_busy: AtomicBool::new(false),
                 notice: Mutex::new(String::new()),
+                last_nv12: Mutex::new(None),
+                disp_w: AtomicU32::new(0),
+                disp_h: AtomicU32::new(0),
                 clip_guard: AtomicU32::new(0),
                 uhid_keyboard: AtomicBool::new(false),
                 uhid_mouse: AtomicBool::new(false),
                 hidden_cursor: AtomicBool::new(false),
                 mouse_mask: AtomicU8::new(0),
                 control_epoch: AtomicU32::new(0),
-                text_buf: Mutex::new(Vec::new()),
                 frames_taken: AtomicU32::new(0),
                 paint_count: AtomicU32::new(0),
                 paint_fps: AtomicU32::new(0),
@@ -952,6 +1049,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_CREATE => {
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            // 拦截输入法：把本窗口的 IME 上下文摘掉。没有上下文，输入法既不激活、
+            // 也不弹候选窗，按键直接落成英文（不再有「拼音 + 中文候选」这条通路）。
+            // 返回的旧上下文归窗口所有，进程退出时随窗口一起销毁，不必还回去。
+            let old = ImmAssociateContext(hwnd, HIMC::default());
+            if debug_on() {
+                println!(
+                    "[ime] 输入法上下文已摘掉（原上下文：{}）",
+                    if old.is_invalid() { "无" } else { "有" }
+                );
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -987,9 +1094,10 @@ fn paint(hwnd: HWND, shared: &Shared) {
 
         // 排障用：SCRCPY_RS_DEBUG=1 时把客户区与面板几何打一次，便于脚本/人工核对坐标
         if debug_on() {
-            static LAST: AtomicI32 = AtomicI32::new(0);
-            let key = cw * 10_000_000 + ch * 1_000 + pw;
-            if LAST.swap(key, Ordering::Relaxed) != key {
+            static LAST: AtomicIsize = AtomicIsize::new(0);
+            // 用 i64 拼键：debug 构建开着溢出检查，i32 会被 1200 宽的画面直接打爆
+            let key = (cw as i64) * 10_000_000 + (ch as i64) * 1_000 + pw as i64;
+            if LAST.swap(key as isize, Ordering::Relaxed) != key as isize {
                 println!(
                     "[dbg] 客户区 {cw}x{ch} 面板宽 {} 面板起点 x={} 视频区 {:?}",
                     pw,
@@ -1004,6 +1112,13 @@ fn paint(hwnd: HWND, shared: &Shared) {
                 );
             }
         }
+        // 把视频矩形的尺寸告诉解码线程：它据此只转换「窗口里看得见」的那些像素
+        let (vsw, vsh) = shared.video_size();
+        if vsw > 0 && vsh > 0 {
+            let (_, _, vw, vh) = video_rect(cw, ch, pw, vsw as i32, vsh as i32);
+            shared.set_display_size(vw, vh);
+        }
+
         let state = shared.panel_state();
         let panel_state = if pw > 0 { Some(&state) } else { None };
         let dpi = GetDpiForWindow(hwnd);
@@ -1037,10 +1152,12 @@ fn paint(hwnd: HWND, shared: &Shared) {
                         && shared.paint_count.load(Ordering::Relaxed) % 40 == 0
                     {
                         println!(
-                            "[paint] 视频 {:.1} ms / 面板 {:.1} ms（近 40 帧平均）",
+                            "[paint] 视频 {:.1} ms / 面板 {:.1} ms（近 40 帧，面板重画 {} 次）",
                             back.us_video as f64 / 40.0 / 1000.0,
-                            back.us_panel as f64 / 40.0 / 1000.0
+                            back.us_panel as f64 / 40.0 / 1000.0,
+                            back.panel_draws
                         );
+                        back.panel_draws = 0;
                         back.us_video = 0;
                         back.us_panel = 0;
                     }
@@ -1091,6 +1208,33 @@ fn scale_into(
         return;
     }
 
+    // 1:1：帧本来就是按这个尺寸转换出来的，直接整行拷贝
+    if ow == sw && oh == sh {
+        let addr = dst as usize;
+        let bands = crate::pool::threads().min(oh);
+        let rows_per = oh.div_ceil(bands).max(1);
+        crate::pool::scope(|scope| {
+            for band in 0..bands {
+                let y0 = band * rows_per;
+                if y0 >= oh {
+                    break;
+                }
+                let y1 = ((band + 1) * rows_per).min(oh);
+                let src = &src[..];
+                scope.spawn(move || {
+                    let dst = addr as *mut u32;
+                    for row in y0..y1 {
+                        let d = unsafe { dst.add((oy + row) * dst_stride + ox) };
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(src.as_ptr().add(row * sw), d, sw);
+                        }
+                    }
+                });
+            }
+        });
+        return;
+    }
+
     // 每个目标列对应的源列区间先算好，省掉逐像素除法
     let mut xs: Vec<(u32, u32)> = Vec::with_capacity(ow);
     for dx in 0..ow {
@@ -1099,20 +1243,16 @@ fn scale_into(
         xs.push((sx0 as u32, sx1 as u32));
     }
 
+    // 走常驻线程池（不再每帧建线程）。小画面不值得并行：唤醒 worker 比直接算还慢
     let threads = if ow * oh < 150_000 {
         1
     } else {
-        // 每帧都要建线程，数量别太多：4 段已经足够摊平 735k 像素的活，
-        // 再多只是把创建/唤醒的开销翻倍
-        std::thread::available_parallelism()
-            .map(|n| n.get().min(4))
-            .unwrap_or(4)
-            .max(1)
+        crate::pool::threads().min(4)
     };
     let rows_per = oh.div_ceil(threads).max(1);
     let addr = dst as usize;
 
-    std::thread::scope(|scope| {
+    crate::pool::scope(|scope| {
         for band in 0..threads {
             let y0 = band * rows_per;
             if y0 >= oh {
@@ -1201,11 +1341,6 @@ pub(crate) fn debug_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SCRCPY_RS_DEBUG").is_some())
 }
-
-/// 非 ASCII 文本的攒批定时器 id
-const TEXT_TIMER_ID: usize = 0x51;
-/// 攒到这么多码元就先发一次，避免长句被拆成很多次粘贴
-const TEXT_FLUSH_CHARS: usize = 24;
 
 /// 当前修饰键位（UHID 键盘报文用）
 fn mods_byte() -> u8 {
@@ -1550,6 +1685,15 @@ pub(crate) fn vk_to_keycode(vk: u32) -> Option<u32> {
         0x30..=0x39 => KEYCODE_0 + (vk - 0x30),
         0x41..=0x5A => KEYCODE_A + (vk - 0x41),
         0x70..=0x7B => KEYCODE_F1 + (vk - 0x70),
+        // 小键盘：NumLock 关时 Windows 发的是 VK_HOME/方向键（下面已有映射），
+        // 开着时才是 VK_NUMPAD0..9 和四个运算符，必须单独列出来
+        0x60..=0x69 => KEYCODE_NUMPAD_0 + (vk - 0x60),
+        0x6A => KEYCODE_NUMPAD_MULTIPLY,
+        0x6B => KEYCODE_NUMPAD_ADD,
+        0x6C => KEYCODE_NUMPAD_COMMA,
+        0x6D => KEYCODE_NUMPAD_SUBTRACT,
+        0x6E => KEYCODE_NUMPAD_DOT,
+        0x6F => KEYCODE_NUMPAD_DIVIDE,
         0x08 => KEYCODE_DEL,
         0x09 => KEYCODE_TAB,
         0x0D => KEYCODE_ENTER,
@@ -1875,56 +2019,22 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, shared: 
             }
             LRESULT(0)
         }
-        WM_CHAR => {
-            let c = wparam.0 as u16;
-            // 0xFFFF（菜单）/ 0xFFFE 这类伪字符直接丢
-            if c == 0xFFFF || c == 0xFFFE {
-                return LRESULT(0);
-            }
-            // ASCII 可见字符走 keycode 通道（WM_KEYDOWN 已处理），这里只收非 ASCII
-            if c > 0x7F {
-                let mut full = false;
-                if let Ok(mut g) = shared.text_buf.lock() {
-                    // 存码元不存 char：emoji 等代理对不会被拆成两个替换字符
-                    g.push(c);
-                    full = g.len() >= TEXT_FLUSH_CHARS;
-                }
-                if full {
-                    // 一次粘贴十几二十个字就够快了，别为等「安静」把长句拖成多次粘贴
-                    unsafe {
-                        let _ = KillTimer(hwnd, TEXT_TIMER_ID);
-                    }
-                    let text = shared.take_text();
-                    if !text.is_empty() {
-                        shared.with_input(|s| s.on_text(&text));
-                    }
-                } else {
-                    // 60ms 内没有新字符就整段送出。输入法一次提交的多个 WM_CHAR 是连着
-                    // 投递的（间隔≈0），所以这个窗口只用来「等这一批到齐」，不宜太长——
-                    // 每多等一毫秒，用户就晚一点看到字上去
-                    unsafe {
-                        SetTimer(hwnd, TEXT_TIMER_ID, 60, None);
-                    }
-                }
-            }
+        WM_IME_STARTCOMPOSITION => {
+            // 双保险：TSF 类输入法（微软拼音等）未必理会 ImmAssociateContext，
+            // 这里直接拒绝开始组字，候选窗就不会压在画面上
             LRESULT(0)
         }
-        WM_TIMER if wparam.0 == TEXT_TIMER_ID => {
-            unsafe {
-                let _ = KillTimer(hwnd, TEXT_TIMER_ID);
-            }
-            let text = shared.take_text();
-            if !text.is_empty() {
-                shared.with_input(|s| s.on_text(&text));
+        WM_CHAR => {
+            let c = wparam.0 as u16;
+            // 这里只做一件事：把输入法送来的非 ASCII 字符就地丢掉。
+            // 英文可见字符走 WM_KEYDOWN 的 keycode 通道，本来就不经过 WM_CHAR；
+            // 所以中文、日文、emoji、全角标点全都在这一行被拦截，手机端只收到英文。
+            if c > 0x7F && debug_on() {
+                println!("[ime] 已拦截非英文输入 U+{c:04X}");
             }
             LRESULT(0)
         }
         WM_CLOSE => {
-            // 关窗前把还没送出的中文补发出去
-            let text = shared.take_text();
-            if !text.is_empty() {
-                shared.with_input(|s| s.on_text(&text));
-            }
             shared.quit.store(true, Ordering::Relaxed);
             unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -2102,5 +2212,44 @@ mod tests {
         let full = Rect { l: 0, t: 0, r: 1200, b: 2670 };
         let (l, t, r, b) = map_device_rect(full, x, y, sx, sy);
         assert_eq!((l, t, r, b), (x, y, x + w, y + h));
+    }
+
+    /// 小键盘：NumLock 开着时是 VK_NUMPAD0..9，必须映射到 KEYCODE_NUMPAD_*，
+    /// 而不是主键盘的数字（两者在 Android 上是不同的 keycode）
+    #[test]
+    fn keypad_maps_to_numpad_keycodes() {        use crate::control::*;
+        assert_eq!(vk_to_keycode(0x65), Some(KEYCODE_NUMPAD_0 + 5)); // 小键盘 5
+        assert_eq!(vk_to_keycode(0x60), Some(KEYCODE_NUMPAD_0));
+        assert_eq!(vk_to_keycode(0x69), Some(KEYCODE_NUMPAD_0 + 9));
+        assert_eq!(vk_to_keycode(0x6E), Some(KEYCODE_NUMPAD_DOT));
+        assert_eq!(vk_to_keycode(0x6A), Some(KEYCODE_NUMPAD_MULTIPLY));
+        assert_ne!(vk_to_keycode(0x65), vk_to_keycode(0x35));
+    }
+
+    /// 拖细分隔条后，原来面板占的那块像素必须被清掉——
+    /// 否则它会以「旧面板的一小条」形式留在画面上，就是用户看到的「重影」。
+    #[test]
+    fn shrinking_panel_clears_the_vacated_strip() {
+        let Some(mut back) = BackBuffer::new() else {
+            return; // 没有桌面 DC 的环境跳过
+        };
+        let (cw, ch) = (400, 300);
+        assert!(back.ensure(cw, ch));
+        let f = frame(vec![0xFF00_FF00; 64 * 64], 64, 64);
+        let st = panel::State::default();
+
+        // 宽面板：面板左边缘在 x=100，(150,10) 落在面板背景上
+        back.render(cw, ch, 96, 300, false, Some(&f), None, Some(&st));
+        let px = |back: &BackBuffer, x: usize, y: usize| unsafe {
+            *back.bits.add(y * back.stride_px + x)
+        };
+        assert_ne!(px(&back, 150, 10), 0, "宽面板时这里应该是面板背景");
+
+        // 面板变窄到 180：左边缘移到 x=220，(150,10) 让给视频区的黑边
+        back.render(cw, ch, 96, 180, false, Some(&f), None, Some(&st));
+        assert_eq!(px(&back, 150, 10), 0, "让出来的旧面板像素必须被清掉");
+        // 面板本身照常在，视频也照常在（不被清掉）
+        assert_ne!(px(&back, 300, 10), 0, "面板不该被误清");
+        assert_eq!(px(&back, 110, 150), 0xFF00_FF00, "视频像素不该被误清");
     }
 }

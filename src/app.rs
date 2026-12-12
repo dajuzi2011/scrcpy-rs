@@ -11,7 +11,7 @@ use crate::mf::{self, Decoder};
 use crate::sps;
 use crate::video::{Packet, VideoReader};
 use crate::window::{Command, FrameSurface, InputSink, Shared, Window};
-use crate::yuv::{nv12_to_bgra, Matrix};
+use crate::yuv::{nv12_to_bgra, nv12_to_bgra_scaled, Matrix};
 
 /// 把输入事件翻译成控制通道消息，同时负责面板上那些「动作类」功能
 struct AppController {
@@ -167,15 +167,16 @@ impl AppController {
 
     /// 截图：把当前上屏的那一帧写成 PNG
     fn screenshot(&self) {
-        let frame = match self.shared.render_snapshot() {
+        // 显示的是按窗口大小转换的缩略图，截图要的是源分辨率，所以从 NV12 原始帧重新转换
+        let (pixels, width, height) = match self.shared.full_res_frame() {
             Some(f) => f,
             None => {
-                eprintln!("[shot] 当前没有可用的画面（render 槽为空）");
+                eprintln!("[shot] 当前没有可用的画面（还没解出任何一帧）");
                 self.shared.set_notice("还没有画面，截图失败");
                 return;
             }
         };
-        println!("[shot] 取到 {}x{} 帧", frame.width, frame.height);
+        println!("[shot] 取到 {width}x{height} 帧");
         let path = crate::record::default_path(&self.out_dir, "shot", "png");
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -188,7 +189,7 @@ impl AppController {
                 return;
             }
         };
-        match enc.write_png(&path, &frame.pixels, frame.width, frame.height) {
+        match enc.write_png(&path, &pixels, width, height) {
             Ok(()) => {
                 println!("[shot] 已保存 {}", path.display());
                 self.shared
@@ -295,35 +296,6 @@ impl InputSink for AppController {
 
     fn on_key(&mut self, action: u8, keycode: u32, meta: u32) {
         self.with(move |c| c.keycode(action, keycode, 0, meta))
-    }
-
-    fn on_text(&mut self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        // 服务端的 INJECT_TEXT 是用 KeyCharacterMap 逐字符找按键，CJK 没有对应键位，
-        // 只会打印 "Could not inject char u+xxxx" 然后整段丢掉。
-        // 所以只要含非 ASCII，就改走「写设备剪贴板 + 触发粘贴」——这是唯一能真正
-        // 把中文送进设备的通路（官方 scrcpy 的 Ctrl+V 用的也是它）。
-        if crate::control::text_is_typeable(text) {
-            self.with(|c| c.text(text));
-            return;
-        }
-        let seq = crate::clipboard::sequence_number() as u64;
-        let t0 = std::time::Instant::now();
-        let ok = self.with_ok(|c| c.set_clipboard(seq, text, true));
-        if crate::window::debug_on() {
-            println!("[text] set_clipboard 耗时 {} ms（UI 线程）", t0.elapsed().as_millis());
-        }
-        if ok {
-            println!(
-                "[text] 非 ASCII 文本改用剪贴板粘贴（{} 字）",
-                text.chars().count()
-            );
-            self.shared.set_notice("中文已通过「剪贴板粘贴」送入设备");
-        } else {
-            self.shared.set_notice("输入失败：控制通道不可用");
-        }
     }
 
     fn on_command(&mut self, cmd: Command) {
@@ -593,7 +565,32 @@ pub fn set_dump_path(p: Option<std::path::PathBuf>) {
 ///
 /// 面板上的「画面刷新上限」在这里生效：只做时间戳节流，跳过的是**转换 + 上屏**，
 /// 解码照常进行（丢包会破坏参考帧直到下一个 IDR，所以不能在这里丢码流）。
-fn deliver_frame(shared: &Arc<Shared>, f: &mf::RawFrame) {
+/// 截图 / 导出用的全分辨率位图：从 NV12 原始帧重新转换
+fn full_res_bgra(f: &mf::RawFrame) -> (Vec<u32>, usize, usize) {
+    let mut pixels = vec![0u32; f.width * f.height];
+    let (y, uv) = mf::planes(f);
+    nv12_to_bgra(
+        &mut pixels,
+        y,
+        uv,
+        f.width,
+        f.height,
+        f.y_stride,
+        f.uv_stride,
+        Matrix::for_resolution(f.width as u32, f.height as u32),
+    );
+    (pixels, f.width, f.height)
+}
+
+/// 把一帧 NV12 转成 BGRA 并投递给窗口。
+///
+/// 转换的目标尺寸取「视频在窗口里的像素尺寸」，而不是源分辨率：窗口通常只有源画面一半大，
+/// 先转整帧再缩小会让四分之三的转换结果立刻作废。NV12 原始数据另行保留，
+/// 截图时再按全分辨率重新转换。
+///
+/// 面板上的「画面刷新上限」在这里生效：只做时间戳节流，跳过的是**转换 + 上屏**，
+/// 解码照常进行（丢包会破坏参考帧直到下一个 IDR，所以不能在这里丢码流）。
+fn deliver_frame(shared: &Arc<Shared>, f: mf::RawFrame) {
     // 用单调时钟做节流（解码线程只有一个，thread_local 足够）
     thread_local! {
         static LAST_RENDER: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
@@ -617,38 +614,66 @@ fn deliver_frame(shared: &Arc<Shared>, f: &mf::RawFrame) {
             return;
         }
     }
-    let matrix = Matrix::for_resolution(f.width as u32, f.height as u32);
-    let (y, uv) = mf::planes(f);
-    let mut pixels = shared.take_spare().unwrap_or_default();
-    if pixels.len() != f.width * f.height {
-        pixels.resize(f.width * f.height, 0);
+
+    let (sw, sh) = (f.width, f.height);
+    let matrix = Matrix::for_resolution(sw as u32, sh as u32);
+    let nv = Arc::new(f);
+    // 上一帧要是没人拿着（没被截图取走），它的内存就交还给解码器接着用
+    if let Some(buf) = shared.swap_last_nv12(Arc::clone(&nv)) {
+        RECYCLED.with(|c| c.set(Some(buf)));
     }
-    nv12_to_bgra(
-        &mut pixels,
-        y,
-        uv,
-        f.width,
-        f.height,
-        f.y_stride,
-        f.uv_stride,
-        matrix,
-    );
+
     let n = FRAME_NO.fetch_add(1, Ordering::Relaxed);
     if n == 20 {
         if let Some(path) = DUMP_PATH.get() {
-            match bmp::write_bgra(path, &pixels, f.width, f.height) {
+            // 导出的是「解码结果」，用全分辨率，而不是窗口里的缩略图
+            let (pixels, w, h) = full_res_bgra(&nv);
+            match bmp::write_bgra(path, &pixels, w, h) {
                 Ok(()) => println!("[debug] 已导出第 {n} 帧到 {}", path.display()),
                 Err(e) => eprintln!("[debug] 导出帧失败: {e}"),
             }
         }
     }
 
+    // 还没绘制过（拿不到窗口尺寸）时按源分辨率输出；放大也按源分辨率，交给显示端拉伸
+    let (dw, dh) = shared.display_size();
+    let (dw, dh) = if dw == 0 || dh == 0 {
+        (sw, sh)
+    } else {
+        (dw.min(sw), dh.min(sh))
+    };
+    let (y, uv) = mf::planes(&nv);
+    let mut pixels = shared.take_spare().unwrap_or_default();
+    if pixels.len() != dw * dh {
+        pixels.resize(dw * dh, 0);
+    }
+    nv12_to_bgra_scaled(
+        &mut pixels,
+        dw,
+        dh,
+        y,
+        uv,
+        sw,
+        sh,
+        nv.y_stride,
+        nv.uv_stride,
+        matrix,
+    );
+
     shared.push_frame(FrameSurface {
         pixels,
-        width: f.width,
-        height: f.height,
+        width: dw,
+        height: dh,
         arrived: Instant::now(),
     });
+}
+
+thread_local! {
+    /// 上一帧腾出来的 NV12 缓冲，等下一次 handle_packet 时交给解码器
+    static RECYCLED: std::cell::Cell<Option<Vec<u8>>> = const { std::cell::Cell::new(None) };
+    /// 诊断用：解码 / 色彩转换的累计耗时（微秒），每秒结算一次
+    static T_DECODE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static T_CONV: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn handle_packet(pkt: Packet, decoder: &mut Decoder, shared: &Arc<Shared>) -> Result<()> {
@@ -667,9 +692,17 @@ fn handle_packet(pkt: Packet, decoder: &mut Decoder, shared: &Arc<Shared>) -> Re
             }
         }
         Packet::Frame { pts, key, data } => {
-            for f in decoder.decode(&data, pts, key)? {
+            let t0 = Instant::now();
+            let frames = decoder.decode(&data, pts, key)?;
+            T_DECODE.with(|c| c.set(c.get() + t0.elapsed().as_micros() as u64));
+            for f in frames {
                 shared.set_video_size(f.width as u32, f.height as u32);
-                deliver_frame(shared, &f);
+                let t1 = Instant::now();
+                deliver_frame(shared, f);
+                T_CONV.with(|c| c.set(c.get() + t1.elapsed().as_micros() as u64));
+            }
+            if let Some(buf) = RECYCLED.take() {
+                decoder.give_buffer(buf);
             }
         }
     }
@@ -754,7 +787,14 @@ fn decode_loop(
                             "{base_title} | {w}x{h} @ 解码 {rate:.0}fps / 上屏 {paint}fps"
                         ));
                         if crate::window::debug_on() {
-                            println!("[fps] 解码 {rate:.0} fps / 队列滞后 {} ms", lat_last / 1000);
+                            let d = T_DECODE.with(std::cell::Cell::take);
+                            let c = T_CONV.with(std::cell::Cell::take);
+                            println!(
+                                "[dec] 解码 {:.1} ms / 转换 {:.1} ms   [fps] 解码 {rate:.0} fps / 队列滞后 {} ms",
+                                d as f64 / 1000.0 / fps.frames.max(1) as f64,
+                                c as f64 / 1000.0 / fps.frames.max(1) as f64,
+                                lat_last / 1000
+                            );
                         }
 
                         // 积压自愈：滞后超过 1.2s 说明采集帧率一直高于我们的处理能力，
@@ -1360,19 +1400,43 @@ pub fn run_file(path: &std::path::Path, opts: &crate::cli::Options) -> Result<()
         }
         let start = Instant::now();
         let mut pushed = 0usize;
+        let mut stat_since = Instant::now();
+        let mut stat_frames = 0u32;
         for (idx, (range, key)) in aus.iter().enumerate() {
             if shared2.quit.load(Ordering::Relaxed) {
                 return;
             }
             let pts = idx as u64 * 16_666;
+            let t0 = Instant::now();
             match decoder.decode(&data[range.clone()], pts, *key) {
                 Ok(frames) => {
-                    for f in &frames {
+                    T_DECODE.with(|c| c.set(c.get() + t0.elapsed().as_micros() as u64));
+                    for f in frames {
+                        let t1 = Instant::now();
                         deliver_frame(&shared2, f);
+                        T_CONV.with(|c| c.set(c.get() + t1.elapsed().as_micros() as u64));
                         pushed += 1;
+                        stat_frames += 1;
+                    }
+                    if let Some(buf) = RECYCLED.take() {
+                        decoder.give_buffer(buf);
                     }
                 }
                 Err(e) => eprintln!("[file] 解码失败: {e}"),
+            }
+            // 回放模式没有 decode_loop，这里自己每秒结算一次分段耗时
+            if crate::window::debug_on() && stat_since.elapsed() >= Duration::from_secs(1) {
+                let n = stat_frames.max(1);
+                let d = T_DECODE.with(std::cell::Cell::take);
+                let c = T_CONV.with(std::cell::Cell::take);
+                println!(
+                    "[dec] 解码 {:.1} ms / 转换 {:.1} ms   [fps] 解码 {} fps",
+                    d as f64 / 1000.0 / n as f64,
+                    c as f64 / 1000.0 / n as f64,
+                    stat_frames
+                );
+                stat_since = Instant::now();
+                stat_frames = 0;
             }
             let target = Duration::from_micros(pts + 16_666);
             let elapsed = start.elapsed();
